@@ -5,11 +5,12 @@
 @desc: adata 请求工具类
 @author: 1nchaos
 @time:2023/3/30
-@log: 封装请求次数
+@log: 封装请求次数，增加频率限制
 """
 
 import threading
 import time
+from urllib.parse import urlparse
 
 import requests
 
@@ -41,6 +42,86 @@ class SunProxy(object):
             del cls._data[key]
 
 
+class RateLimiter(object):
+    _instance = None
+    _lock = threading.Lock()
+    _default_limit = 30
+    _domain_limits = {}
+    _request_history = {}
+
+    def __new__(cls):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+        return cls._instance
+
+    @classmethod
+    def set_default_limit(cls, limit):
+        with cls._lock:
+            cls._default_limit = limit
+
+    @classmethod
+    def set_domain_limit(cls, domain, limit):
+        with cls._lock:
+            cls._domain_limits[domain] = limit
+
+    @classmethod
+    def _get_limit(cls, domain):
+        return cls._domain_limits.get(domain, cls._default_limit)
+    
+    @classmethod
+    def wait_if_needed(cls, url):
+        domain = urlparse(url).netloc
+        while True:                          # 修改1：用循环代替递归
+            now = time.time()
+            one_minute_ago = now - 60
+            with cls._lock:                  # 每次循环重新获取锁
+                # 初始化或清理历史记录
+                if domain not in cls._request_history:
+                    cls._request_history[domain] = []
+                history = cls._request_history[domain]
+                history = [t for t in history if t > one_minute_ago]
+                cls._request_history[domain] = history
+
+                limit = cls._get_limit(domain)
+                if len(history) < limit:      # 有可用配额
+                    history.append(now)       # 记录当前请求时间
+                    return                    # 退出循环，请求放行
+
+                # 达到限制，计算需要等待的时间
+                wait_time = history[0] - one_minute_ago
+                if wait_time < 0:
+                    wait_time = 0
+            # 修改2：在锁外等待，避免阻塞其他线程
+            if wait_time > 0:
+                time.sleep(wait_time)
+            # 等待结束后自动进入下一次循环，重新检查配额
+    # @classmethod
+    # def wait_if_needed(cls, url):
+    #     domain = urlparse(url).netloc
+    #     now = time.time()
+    #     one_minute_ago = now - 60
+
+    #     with cls._lock:
+    #         if domain not in cls._request_history:
+    #             cls._request_history[domain] = []
+
+    #         history = cls._request_history[domain]
+    #         history = [t for t in history if t > one_minute_ago]
+    #         cls._request_history[domain] = history
+
+    #         limit = cls._get_limit(domain)
+    #         if len(history) >= limit:
+    #             wait_time = history[0] - one_minute_ago
+    #             if wait_time > 0:
+    #                 time.sleep(wait_time)
+    #             cls.wait_if_needed(url)
+    #             return
+
+    #         history.append(now)
+
+
 class SunRequests(object):
     def __init__(self, sun_proxy: SunProxy = None) -> None:
         super().__init__()
@@ -58,6 +139,8 @@ class SunRequests(object):
         :param kwargs: 其它 requests 参数，用法相同
         :return: res
         """
+        # 0. 频率限制检查
+        RateLimiter.wait_if_needed(url)
         # 1. 获取设置代理
         proxies = self.__get_proxies(proxies)
         # 2. 请求数据结果
@@ -91,3 +174,4 @@ class SunRequests(object):
 
 
 sun_requests = SunRequests()
+rate_limiter = RateLimiter()
